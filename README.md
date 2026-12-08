@@ -154,7 +154,7 @@ exporter.py           CSV export and protocol chart generation
 replay.py             CSV loading and replay into the live buffer
 notifier.py           SMTP email notifications
 icons.py              System symbolic icon loader with built-in fallbacks
-assets/               Logo and demo video captions
+assets/               Logo, demo video and captions
 .streamlit/           Streamlit theme configuration
 tests/                Pytest suite
 ```
