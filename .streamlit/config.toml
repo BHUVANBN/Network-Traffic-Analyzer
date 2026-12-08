@@ -1,0 +1,55 @@
+# Sentinel — GNOME / Ubuntu Yaru look with a dull slate-blue accent. Palettes avoid pink/magenta.
+# Streamlit follows the OS light/dark preference automatically
+# ("Use system setting" in the ⋮ menu); both palettes are defined below.
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+font = "'Google Sans Flex', 'Ubuntu Sans', Ubuntu, Cantarell, 'Noto Sans', system-ui, sans-serif"
+headingFont = "'Google Sans Flex', 'Ubuntu Sans', Ubuntu, Cantarell, 'Noto Sans', system-ui, sans-serif"
+codeFont = "'Ubuntu Sans Mono', 'Ubuntu Mono', 'Source Code Pro', monospace"
+baseFontSize = 15
+metricValueFontSize = "1.8rem"
+baseRadius = "12px"
+buttonRadius = "8px"
+showSidebarBorder = true
+showWidgetBorder = true
+
+# ── Light ──
+[theme.light]
+primaryColor = "#4f6d8f"
+backgroundColor = "#f6f7f9"
+secondaryBackgroundColor = "#eef1f4"
+textColor = "#2b2f36"
+linkColor = "#3f5f85"
+borderColor = "#dde2e8"
+dataframeHeaderBackgroundColor = "#f1f4f7"
+redColor = "#c7162b"
+orangeColor = "#b86e00"
+greenColor = "#1b7f3b"
+blueColor = "#4f6d8f"
+chartCategoricalColors = ["#4f6d8f", "#8ea6c0", "#6f8396", "#5f8f96", "#b08d57", "#7a8fa6", "#9aa5b1", "#8b7d6f"]
+
+[theme.light.sidebar]
+backgroundColor = "#eef1f4"
+secondaryBackgroundColor = "#ffffff"
+
+# ── Dark (Yaru-dark greys) ──
+[theme.dark]
+primaryColor = "#5b7aa0"
+backgroundColor = "#2c2c2c"
+secondaryBackgroundColor = "#363636"
+textColor = "#f7f7f7"
+linkColor = "#9db8d6"
+borderColor = "#3d3d3d"
+dataframeHeaderBackgroundColor = "#333333"
+blueColor = "#7f9fc4"
+redColor = "#ed333b"
+orangeColor = "#ffa348"
+greenColor = "#57e389"
+chartCategoricalColors = ["#7f9fc4", "#a9bfd8", "#94a7b8", "#7fb0b5", "#d2b27c", "#8ea3bb", "#b5bec8", "#b4a594"]
+
+[theme.dark.sidebar]
+backgroundColor = "#272727"
+secondaryBackgroundColor = "#333333"

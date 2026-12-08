@@ -1,47 +1,84 @@
-def detect_alerts(df, port_scan_threshold=10, flood_threshold=100, syn_flood_threshold=50):
+"""
+Threat detection over a sliding time window.
+
+Each alert carries a stable `key` (type + offending source) so the UI and the
+email notifier can de-duplicate it even though its message (which contains
+live counts) changes on every refresh.
+"""
+import time
+
+DEFAULT_WINDOW = 10  # seconds
+
+
+def _recent(df, window, now):
+    if "epoch" not in df.columns:
+        return df  # e.g. replayed legacy CSV without timestamps: use everything
+    now = time.time() if now is None else now
+    return df[df["epoch"] >= now - window]
+
+
+def _syn_only(df):
+    """Bare SYN packets = connection attempts (excludes SYN-ACK replies)."""
+    if "tcp_flags" not in df.columns:
+        return df.iloc[0:0]
+    return df[(df["protocol"] == "TCP") & (df["tcp_flags"] == "SYN")]
+
+
+def detect_alerts(df, port_scan_threshold=15, flood_threshold=500,
+                  syn_flood_threshold=50, window=DEFAULT_WINDOW, now=None):
     """
-    Improvement #12 — thresholds are now parameters (fed from UI sliders).
-    Improvement #17 — added SYN flood detection via TCP flags.
+    port_scan_threshold : distinct destination ports probed with bare SYNs by
+                          one source within the window.
+    flood_threshold     : average packets/second from one source over the window.
+    syn_flood_threshold : bare SYN packets from one source within the window.
     """
     alerts = []
-    if df.empty:
+    if df is None or df.empty:
         return alerts
 
-    # Port scan: one source hitting many unique destination ports
-    if "dst_port" in df.columns:
-        port_scan = (
-            df[df["protocol"] == "TCP"]
-            .groupby("src_ip")["dst_port"]
-            .nunique()
-        )
-        for ip, count in port_scan.items():
+    recent = _recent(df, window, now)
+    if recent.empty:
+        return alerts
+    syns = _syn_only(recent)
+
+    # Port scan — counting only connection attempts avoids flagging servers
+    # whose replies go to many random client ephemeral ports.
+    if not syns.empty:
+        # (Distinct ports, not host/port pairs: a browser opening :443 to
+        # dozens of CDN hosts is normal; one source hitting many ports is not.)
+        probed = syns.groupby("src_ip")["dst_port"].nunique()
+        for ip, count in probed.items():
             if count > port_scan_threshold:
                 alerts.append({
+                    "key":      f"PORT SCAN|{ip}",
                     "type":     "PORT SCAN",
-                    "message":  f"{ip} scanned {count} unique ports",
+                    "source":   ip,
+                    "message":  f"{ip} probed {count} distinct ports in the last {window}s",
                     "severity": "High",
                 })
 
-    # Flood: single source sending massive packet counts
-    flood = df["src_ip"].value_counts()
-    for ip, count in flood.items():
-        if count > flood_threshold:
+    # Flood — sustained packet rate from a single source.
+    rates = recent["src_ip"].value_counts() / float(window)
+    for ip, rate in rates.items():
+        if rate > flood_threshold:
             alerts.append({
+                "key":      f"FLOOD|{ip}",
                 "type":     "FLOOD",
-                "message":  f"{ip} sent {count} packets in capture period",
+                "source":   ip,
+                "message":  f"{ip} is sending {rate:,.0f} packets/s (last {window}s)",
                 "severity": "Medium",
             })
 
-    # SYN flood: many pure-SYN packets (half-open connection attack)
-    if "tcp_flags" in df.columns:
-        syn_only = df[(df["protocol"] == "TCP") & (df["tcp_flags"] == "SYN")]
-        syn_counts = syn_only["src_ip"].value_counts()
-        for ip, count in syn_counts.items():
-            if count > syn_flood_threshold:
-                alerts.append({
-                    "type":     "SYN FLOOD",
-                    "message":  f"{ip} sent {count} bare SYN packets — possible half-open attack",
-                    "severity": "High",
-                })
+    # SYN flood — many half-open connection attempts.
+    for ip, count in syns["src_ip"].value_counts().items():
+        if count > syn_flood_threshold:
+            alerts.append({
+                "key":      f"SYN FLOOD|{ip}",
+                "type":     "SYN FLOOD",
+                "source":   ip,
+                "message":  f"{ip} sent {count} bare SYN packets in the last {window}s "
+                            "— possible half-open attack",
+                "severity": "High",
+            })
 
     return alerts

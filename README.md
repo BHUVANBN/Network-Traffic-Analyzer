@@ -1,7 +1,7 @@
 # 🛡️ Sentinel | Enterprise Network Traffic Analyzer
 
 <div align="center">
-  <img src="dot-timeline-template-png.png" alt="Sentinel Logo" width="120" />
+  <img src="assets/logo.svg" alt="Sentinel Logo" width="120" />
 </div>
 
 <p align="center">
@@ -21,20 +21,23 @@ Built with **Scapy** for robust packet dissection, **Pandas** for high-speed dat
 
 ### 📡 Core Networking
 - **Live Packet Sniffing**: Continuous, real-time capturing using background threading.
-- **Thread-Safe Architecture**: Employs an efficient `collections.deque` ring-buffer capable of maintaining a rolling log of up to 10,000 packets without memory leaks.
-- **Protocol Support**: Decodes IPv4/IPv6, TCP, UDP, ICMP, and ARP traffic.
+- **Thread-Safe Architecture**: A lock-guarded `collections.deque` ring-buffer keeps a rolling log of up to 10,000 packets; the UI only ever reads consistent snapshots.
+- **Protocol Support**: Decodes IPv4/IPv6, TCP, UDP, ICMP, and ARP traffic, with a printable payload preview per packet.
+- **Interface Selector & Start/Stop**: Choose the capture interface and pause/resume sniffing from the sidebar. Missing root privileges are reported in the UI instead of failing silently.
+- **Packet Replay**: Re-play any exported CSV into the dashboard at a chosen speed — great for demos and offline analysis.
 
 ### 🧠 Threat Intelligence & Alerts
-- **Dynamic Threat Detection**: Automatically identifies network anomalies.
-  - **Port Scans**: Detects single IPs attempting to access numerous sequential or random ports.
-  - **Traffic Floods**: Detects volumetric Denial-of-Service (DoS) behavior.
-  - **SYN Floods**: Specifically targets half-open TCP connection attacks.
-- **Configurable Sensitivity**: Adjust detection thresholds on the fly directly from the dashboard UI.
-- **Alert Persistence & Export**: Maintains a full alert history log for the session.
-- **SMTP Notifications**: Optionally trigger automatic email alerts to administrators for High-Severity threats.
+- **Dynamic Threat Detection** over a sliding time window (default 10 s):
+  - **Port Scans**: One source probing many distinct destination ports with bare SYNs (server replies to ephemeral ports are *not* flagged).
+  - **Traffic Floods**: Sustained packets/second from a single source.
+  - **SYN Floods**: Many half-open TCP connection attempts from one source.
+- **Configurable Sensitivity**: Adjust the window and thresholds on the fly from the sidebar.
+- **Alert History**: Each threat is tracked once per type + source, with first/last seen times and hit count.
+- **SMTP Notifications**: Configure SMTP (STARTTLS or SSL) in the sidebar, send a test email, and receive alerts — de-duplicated with a 15-minute cooldown per threat.
 
 ### 📊 Advanced Analytics & Visualizations
-- **Time-Series Monitoring**: Filled area charts graphing live network throughput (Packets / Second).
+- **Time-Series Monitoring**: Filled area chart of packets/second over the last 2 minutes (idle seconds shown as zero).
+- **Protocol Filter**: Focus every chart and the packet log on TCP, UDP, ICMP, ARP or Other.
 - **Deep Packet Analytics**:
   - **Packet Size Distributions**: Automatically groups and graphs packet payloads by byte size.
   - **TCP Flag Breakdowns**: Tracks SYN, ACK, FIN, PSH, URG, and RST flags.
@@ -43,21 +46,23 @@ Built with **Scapy** for robust packet dissection, **Pandas** for high-speed dat
 - **DNS Query Tracking**: Performs Deep Packet Inspection (DPI) on UDP Port 53 to log and track requested domain names in real time.
 
 ### 🌍 Geolocation & Enrichment
-- **Live World Map**: Plots public IP traffic on an interactive dark-themed Folium map.
-- **Reverse DNS**: Uses local socket layers to resolve raw IP addresses back into readable Hostnames.
-- **Intelligent IP Geolocation**: Connects to `ip-api.com` to resolve physical locations, utilizing an internal caching layer to strictly respect free-tier rate limits and automatically bypass local subnets.
+- **Live World Map**: Plots the busiest public IPs on an interactive Plotly geo map that updates smoothly with the live view.
+- **Reverse DNS**: Resolves IP addresses back into hostnames in the background (never blocks the UI).
+- **Intelligent IP Geolocation**: Uses `ip-api.com` with caching, background lookups and a built-in rate limiter (40 req/min) to respect the free tier. Private, loopback, link-local, multicast and other non-routable addresses are never sent. Can be switched off in the sidebar for privacy.
 
 ### 🎨 UI & Quality of Life
 - **Unified Navigation Bar**: All session KPIs, capture controls, and action buttons are accessible via a sleek, unified top bar.
-- **Dark & Light Mode**: Seamless UI toggling via custom CSS injections.
-- **Browser-Native Exports**: Instantly download your current 10,000-packet buffer directly to your browser as a UTF-8 CSV file.
+- **Native GNOME / Ubuntu look**: Styled after libadwaita and Yaru greys with a dull slate-blue accent (`.streamlit/config.toml`) — header bar, boxed lists, cards and a status page. Light/dark automatically follows your OS setting.
+- **System icons**: Section icons are the GNOME *symbolic* icons of your installed icon theme (Yaru, Adwaita, …), loaded at runtime by `icons.py` and tinted to match the theme; other platforms get built-in line icons. Set `SENTINEL_ICON_THEME` to force a theme. Widgets use Material Symbols.
+- **Browser-Native Exports**: Download the current packet buffer as a UTF-8 CSV (generated on click; cells are protected against spreadsheet formula injection).
+- **Smooth Auto-Refresh**: Only the dashboard body refreshes (configurable 1–10 s), so sidebar inputs are never interrupted.
 
 ---
 
 ## 🛠️ Installation
 
 ### 1. Prerequisites
-- **Python**: Version 3.8 or newer.
+- **Python**: Version 3.9 or newer.
 - **Linux / macOS**: Application requires `sudo`/`root` privileges to bind raw network sockets for sniffing.
 - **Windows**: Run your terminal as an **Administrator**. You must also have [Npcap](https://npcap.com/) installed on your machine.
 
@@ -74,19 +79,35 @@ sudo ./venv/bin/streamlit run main.py
 ```
 *(Note: Use your specific virtual environment path or global `streamlit` binary as necessary.)*
 
+On Linux you can avoid running the whole app as root by granting the interpreter capture capabilities instead:
+```bash
+sudo setcap cap_net_raw,cap_net_admin=eip "$(readlink -f ./venv/bin/python)"
+./venv/bin/streamlit run main.py
+```
+
+### 4. Run the Tests
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests
+```
+
 ---
 
 ## 📁 Project Architecture
 
 - `main.py` — Application entry point.
-- `display.py` — The core Streamlit frontend, containing the unified navbar and complex layout matrix.
-- `capture.py` — The background Scapy sniffing engine and thread-safe data buffer.
-- `analyzer.py` — Heavy Pandas analytics logic, data transformation, and grouping.
-- `alert.py` — Security logic, dynamic thresholding, and threat modeling.
-- `geoip.py` — Caching layer, reverse DNS hostname lookups, and Geolocation API logic.
-- `dns_tracker.py` — Specific packet parsing to extract domain requests from DNS layers.
-- `exporter.py` — In-memory conversion of raw packets to downloadable CSVs.
-- `notifier.py` — SMTP email configuration and alert dispatching.
+- `display.py` — The Streamlit frontend: sidebar controls, header bar and the auto-refreshing dashboard.
+- `icons.py` — Loads the system's GNOME symbolic icons (with fallbacks).
+- `.streamlit/config.toml` — Yaru light/dark theme, fonts and corner radii (run `streamlit` from the project folder so it is picked up).
+- `capture.py` — The background Scapy sniffing engine, packet parsing and the thread-safe buffer.
+- `analyzer.py` — Pandas analytics: summaries, time series, size / flag / ICMP breakdowns.
+- `alert.py` — Windowed threat detection (port scan, flood, SYN flood).
+- `geoip.py` — Non-blocking, rate-limited geolocation and reverse DNS with caching.
+- `dns_tracker.py` — DNS query aggregation helpers.
+- `exporter.py` — CSV export (in-memory or to disk with a Matplotlib protocol chart).
+- `replay.py` — Loads exported CSVs and replays them into the live buffer.
+- `notifier.py` — SMTP email alerts with de-duplication and cooldown.
+- `tests/` — Pytest suite covering parsing, analytics, detection, export and replay.
 
 ---
 
@@ -98,4 +119,4 @@ Running this tool on networks you do not own, or networks where you do not have 
 This tool captures real, raw network packets. It is designed solely for learning about network protocols, building Python-based data pipelines, and understanding foundational cybersecurity threat behaviors.
 
 ---
-*Built with Scapy, Pandas, Folium, and Streamlit.*
+*Built with Scapy, Pandas, Plotly, and Streamlit.*
