@@ -1,6 +1,4 @@
 <div align="center">
-  <img src="assets/logo.svg" alt="Sentinel" width="110" />
-
   <h1>Sentinel</h1>
 
   <p>A real-time network traffic analyzer with threat detection, built on Scapy, Pandas and Streamlit.</p>
@@ -11,10 +9,6 @@
 ## Demo
 
 https://github.com/user-attachments/assets/29260a42-0342-497a-a284-a7222899d3d3
-
-A three-minute narrated walkthrough covering the architecture, setup, every dashboard panel, threat detection, the sidebar controls and capture replay. Captions are embedded in the video and also available as [`assets/demo.srt`](assets/demo.srt).
-
-The recording shows the actual application analyzing sample traffic, including a simulated port scan and SYN flood.
 
 ## Overview
 
