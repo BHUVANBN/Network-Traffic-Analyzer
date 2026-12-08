@@ -1,333 +1,638 @@
-import streamlit as st
+"""
+Sentinel dashboard — styled after GNOME / libadwaita (Ubuntu Yaru).
+
+Colours, fonts and radii come from .streamlit/config.toml, which defines
+GNOME-style light and dark palettes with a dull slate-blue accent; Streamlit
+follows the OS light/dark setting.
+Custom HTML pieces (header bar, boxed lists, status page) use the system's
+GNOME symbolic icons via icons.py; native widgets use Material Symbols.
+"""
+import base64
+import datetime
+import html
+import threading
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
-import datetime, time, io
+import streamlit as st
 
 import capture
-from analyzer import (analyze_packets, get_time_series,
-                      get_size_distribution, get_tcp_flag_counts, get_icmp_breakdown)
-from alert import detect_alerts
-from exporter import get_csv_bytes
-from geoip import get_ip_info, get_ip_coords, get_hostname
-from dns_tracker import get_top_domains
-from notifier import send_email_alert, reset_notifications
+import geoip
 import replay as replay_mod
+from alert import detect_alerts
+from analyzer import (analyze_packets, get_icmp_breakdown, get_size_distribution,
+                      get_tcp_flag_counts, get_time_series)
+from dns_tracker import get_top_domains
+from exporter import get_csv_bytes
+from geoip import get_hostname, get_ip_coords, get_ip_info, is_private
+from icons import icon
+from notifier import config_complete, reset_notifications, send_email_alert, send_test_email
 
-# ── try folium (optional) ─────────────────────────────────────────────────────
-try:
-    import folium
-    from streamlit_folium import st_folium
-    HAS_FOLIUM = True
-except ImportError:
-    HAS_FOLIUM = False
+BASE_DIR = Path(__file__).resolve().parent
+LOGO_SVG = BASE_DIR / "assets" / "logo.svg"
+LOGO_PNG = BASE_DIR / "assets" / "logo.png"
 
-SEVERITY_STYLE = {
-    "High":   {"bg":"rgba(255,59,48,.08)",  "border":"rgba(255,59,48,.3)",  "color":"#FF3B30","badge":"rgba(255,59,48,.25)"},
-    "Medium": {"bg":"rgba(255,149,0,.08)",  "border":"rgba(255,149,0,.3)",  "color":"#FF9500","badge":"rgba(255,149,0,.25)"},
-    "Low":    {"bg":"rgba(255,214,10,.08)", "border":"rgba(255,214,10,.3)", "color":"#FFD60A","badge":"rgba(255,214,10,.25)"},
-}
-COLORS = ["#007AFF","#5E5CE6","#FF2D55","#AF52DE","#FF9500","#34C759"]
-CHART_LAYOUT = dict(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                    font_color="white", margin=dict(t=10,b=10,l=0,r=0))
+PROTOCOLS = ["All", "TCP", "UDP", "ICMP", "ARP", "Other"]
+LOG_COLUMNS = ["timestamp", "src_ip", "src_port", "dst_ip", "dst_port", "protocol",
+               "size", "tcp_flags", "icmp_type", "info", "payload"]
 
-LIGHT_BG  = "#F2F2F7"; LIGHT_CARD = "rgba(255,255,255,0.9)"; LIGHT_TEXT = "#1C1C1E"
-DARK_BG   = "#000000"; DARK_CARD  = "rgba(20,20,22,0.85)";   DARK_TEXT  = "#FFFFFF"
+# Mid-tone dull blues that read well on both light (white) and dark cards, so
+# charts never depend on knowing the theme in Python (theme switches are
+# applied by the browser instantly).
+C_BLUE, C_SLATE, C_TEAL, C_STEEL, C_AMBER = "#6383a8", "#7d8fa3", "#4f9198", "#8aa1bb", "#b88f4d"
+DONUT = [C_BLUE, C_STEEL, C_TEAL, C_AMBER, C_SLATE, "#5a6f86"]
+# Map colours are translucent so they adapt to the card underneath.
+MAP = dict(ocean="rgba(127,145,165,.10)", land="rgba(127,145,165,.38)",
+           border="rgba(127,145,165,.75)", marker="#6383a8", outline="rgba(255,255,255,.85)")
+SEVERITY = {"High": "err", "Medium": "warn", "Low": "warn"}
 
+# Results from the background email thread (session_state is not thread-safe).
+_EMAIL_STATUS = {}
 
-def _css(theme):
-    bg    = LIGHT_BG   if theme=="Light" else DARK_BG
-    card  = LIGHT_CARD if theme=="Light" else DARK_CARD
-    txt   = LIGHT_TEXT if theme=="Light" else DARK_TEXT
-    side  = "#FFFFFF"  if theme=="Light" else "#0A0A0B"
-    st.markdown(f"""<style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-    :root{{--blue:#007AFF;--green:#34C759;--red:#FF3B30;--border:rgba(128,128,128,.12);}}
-    .stApp{{background:{bg};color:{txt};font-family:'Inter',-apple-system,sans-serif;}}
-    section[data-testid="stSidebar"]{{background-color:{side}!important;border-right:1px solid var(--border);}}
-    .kard{{background:{card};border:1px solid var(--border);border-radius:16px;padding:20px;margin-bottom:16px;}}
-    .pill{{display:inline-flex;align-items:center;padding:4px 12px;border-radius:100px;
-           font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;}}
-    .pill-on{{background:rgba(52,199,89,.15);color:#34C759;border:1px solid rgba(52,199,89,.25);}}
-    .pill-off{{background:rgba(128,128,128,.1);color:rgba(128,128,128,.8);border:1px solid var(--border);}}
-    .dot{{width:6px;height:6px;border-radius:50%;margin-right:8px;display:inline-block;}}
-    .dot-on{{background:#34C759;box-shadow:0 0 8px #34C759;}}
-    .dot-off{{background:rgba(128,128,128,.5);}}
-    .abadge{{display:inline-flex;align-items:center;padding:2px 8px;border-radius:6px;
-             font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;margin-left:8px;}}
-    .geo-row{{display:flex;justify-content:space-between;align-items:center;
-              padding:8px 0;border-bottom:1px solid var(--border);font-size:.83rem;}}
-    .mono{{font-family:monospace;color:#007AFF;}}
-    .dim{{opacity:.45;font-size:.75rem;font-style:italic;}}
-    [data-testid="stMetricValue"]{{font-size:2rem!important;}}
-    [data-testid="stMetricLabel"]{{opacity:.5!important;font-size:.72rem!important;}}
-    .js-plotly-plot .plotly .main-svg{{background:transparent!important;}}
-    .stDownloadButton>button{{width:100%;background:rgba(0,122,255,.1)!important;
-        border:1px solid rgba(0,122,255,.3)!important;color:#007AFF!important;}}
-    </style>""", unsafe_allow_html=True)
+esc = html.escape
 
 
-def _icon(path, w=20, h=20):
-    return f'<svg width="{w}" height="{h}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:6px">{path}</svg>'
-
-import base64
-try:
-    with open("dot-timeline-template-png.png", "rb") as _f:
-        _b64 = base64.b64encode(_f.read()).decode()
-        SHIELD = f'<img src="data:image/png;base64,{_b64}" style="width:42px;height:42px;object-fit:contain;">'
-except Exception:
-    SHIELD = _icon('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>', 22, 22)
-ACTIVITY = _icon('<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>')
-ALERT_IC = _icon('<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>')
-GLOBE    = _icon('<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>')
-DNS_IC   = _icon('<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>')
-
-
-def _init_session():
-    ss = st.session_state
-    if "session_start"   not in ss: ss.session_start   = datetime.datetime.now()
-    if "alert_history"   not in ss: ss.alert_history   = []
-    if "theme"           not in ss: ss.theme           = "Dark"
-    if "email_cfg"       not in ss: ss.email_cfg       = {}
-    if "email_alerts_on" not in ss: ss.email_alerts_on = False
-    if "replay_thread"   not in ss: ss.replay_thread   = None
-
-
-def _navbar(df):
-    ss = st.session_state
-    on = capture.is_capturing
-    cnt = len(capture.captured_packets)
-
+# ── Styling ──────────────────────────────────────────────────────────────────
+def _css():
+    """All colours use CSS light-dark(), resolved by the browser from the
+    color-scheme Streamlit sets on the app — so switching theme (or the OS
+    switching light/dark) restyles instantly, without a page refresh."""
     st.markdown("""<style>
-    .nav-container { padding: 10px 0; margin-bottom: 20px; border-bottom: 1px solid var(--border); }
+    @import url('https://fonts.googleapis.com/css2?family=Ubuntu+Sans:wght@400;500;600;700;800&family=Ubuntu+Sans+Mono&display=swap');
+    :root{
+      --card:light-dark(#ffffff,#363636);
+      --card-border:light-dark(#e1e5ea,rgba(255,255,255,.06));
+      --shadow:light-dark(0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(0,0,0,.35));
+      --text:light-dark(#2b2f36,#f7f7f7);
+      --dim:light-dark(#5f6b7a,rgba(247,247,247,.6));
+      --hover:light-dark(rgba(40,60,90,.05),rgba(255,255,255,.05));
+      --sep:light-dark(#e9edf1,rgba(255,255,255,.08));
+      --accent:light-dark(#3f5f85,#9db8d6);
+      --ok:light-dark(#1b7f3b,#57e389);
+      --warn:light-dark(#b86e00,#ffa348);
+      --err:light-dark(#c7162b,#ed333b);
+    }
+    [data-testid="stDecoration"]{display:none;}
+    header[data-testid="stHeader"]{background:transparent;}
+    .block-container{padding-top:2.2rem;max-width:1500px;}
+    .ico{vertical-align:-3px;flex:none;}
+
+    /* cards: bordered containers whose key starts with "card" */
+    [class*="st-key-card"]{background:var(--card)!important;border:1px solid var(--card-border)!important;
+        box-shadow:var(--shadow);}
+    [data-testid="stMetric"]{background:var(--card);border-color:var(--card-border)!important;box-shadow:var(--shadow);}
+    [data-testid="stMetricLabel"]{color:var(--dim);}
+
+    /* header bar */
+    .gn-title{display:flex;align-items:center;gap:12px;}
+    .gn-title img{width:38px;height:38px;object-fit:contain;}
+    .gn-title h1{font-size:1.35rem;font-weight:800;margin:0;padding:0;line-height:1.15;}
+    .gn-title p{margin:0;font-size:.8rem;color:var(--dim);}
+    .gn-chips{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:.82rem;color:var(--dim);
+        padding-top:8px;}
+    .gn-chips b{color:var(--text);font-weight:600;}
+    .gn-chip{display:inline-flex;align-items:center;gap:6px;}
+
+    /* status pill */
+    .gn-pill{display:inline-flex;align-items:center;gap:7px;padding:3px 11px;border-radius:999px;
+        font-size:.78rem;font-weight:700;}
+    .gn-pill .dot{width:7px;height:7px;border-radius:50%;background:currentColor;}
+    .gn-pill.live{color:var(--ok);background:color-mix(in srgb,var(--ok) 15%,transparent);}
+    .gn-pill.live .dot{box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent);animation:pulse 2s infinite;}
+    .gn-pill.idle{color:var(--dim);background:var(--hover);}
+    .gn-pill.error{color:var(--err);background:var(--hover);}
+    @keyframes pulse{50%{opacity:.45}}
+
+    /* preferences-group title */
+    .gn-group{display:flex;align-items:center;gap:8px;font-weight:700;font-size:.95rem;margin:.35rem 0 .45rem 2px;}
+    .gn-group .sub{font-weight:400;color:var(--dim);font-size:.8rem;margin-left:2px;}
+    .gn-group .count{margin-left:auto;font-weight:600;font-size:.75rem;color:var(--dim);}
+
+    /* boxed list */
+    .gn-list{background:var(--card);border:1px solid var(--card-border);border-radius:12px;
+        box-shadow:var(--shadow);overflow:hidden;}
+    .gn-row{display:flex;align-items:center;gap:12px;padding:10px 14px;min-height:52px;
+        border-bottom:1px solid var(--sep);}
+    .gn-row:last-child{border-bottom:none;}
+    .gn-row:hover{background:var(--hover);}
+    .gn-row .body{flex:1;min-width:0;}
+    .gn-row .t{font-size:.88rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .gn-row .s{font-size:.78rem;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+    .gn-row .suffix{font-size:.8rem;color:var(--dim);white-space:nowrap;display:flex;align-items:center;gap:6px;}
+    .gn-row .lead{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;flex:none;
+        background:var(--hover);color:var(--dim);}
+    .gn-row .lead.err{color:var(--err);}
+    .gn-row .lead.warn{color:var(--warn);}
+    .gn-row .lead.ok{color:var(--ok);background:color-mix(in srgb,var(--ok) 14%,transparent);}
+    .mono{font-family:'Ubuntu Sans Mono','Ubuntu Mono',monospace;}
+    .tag{display:inline-block;padding:1px 8px;border-radius:6px;font-size:.7rem;font-weight:700;
+        letter-spacing:.03em;text-transform:uppercase;}
+    .tag.err{color:#fff;background:var(--err);}
+    .tag.warn{color:#2c2c2c;background:var(--warn);}
+
+    /* status page (empty state) */
+    .gn-status{text-align:center;padding:72px 20px 80px;}
+    .gn-status .big{color:var(--dim);opacity:.6;margin-bottom:18px;}
+    .gn-status h2{font-size:1.6rem;font-weight:800;margin:0 0 6px;}
+    .gn-status p{color:var(--dim);margin:0;}
+
+    /* sidebar */
+    .gn-side-title{display:flex;align-items:center;gap:10px;margin:-.4rem 0 .6rem;}
+    .gn-side-title img{width:28px;height:28px;}
+    .gn-side-title span{font-weight:800;font-size:1.1rem;}
+    .gn-side-label{display:flex;align-items:center;gap:7px;font-size:.78rem;font-weight:700;color:var(--dim);
+        margin:1.1rem 0 .3rem;}
     </style>""", unsafe_allow_html=True)
 
-    c1, c2, c3, c4 = st.columns([3, 1.5, 1.5, 1.2])
 
-    with c1:
-        st.markdown(f"""
-            <div style="margin-top:-30px;display:flex;align-items:center;gap:16px">
-                <div style="background:#007AFF;padding:10px;border-radius:12px;color:#fff">{SHIELD}</div>
-                <div style="flex:1">
-                    <h1 style="font-size:2.4rem;margin:0;font-weight:700;letter-spacing:-.03em">Sentinel</h1>
-                    <p style="opacity:.45;font-size:.8rem;margin-top:2px">NETWORK TRAFFIC ANALYZER</p>
-                </div>
-                <div style="text-align:right;margin-right:20px;">
-                    <div style="font-size:1.8rem;font-weight:700;color:#007AFF">{cnt:,}</div>
-                    <div style="font-size:.65rem;opacity:.4;letter-spacing:.08em">PACKETS CAPTURED</div>
-                </div>
-            </div>""", unsafe_allow_html=True)
-
-    with c2:
-        st.markdown(f"""<p style='font-size:.68rem;font-weight:700;opacity:.4;letter-spacing:.1em;margin-bottom:8px;margin-top:0;'>CONTROL INTERFACE</p>
-            <div class="pill {'pill-on' if on else 'pill-off'}">
-                <span class="dot {'dot-on' if on else 'dot-off'}"></span>
-                {'Live Capture' if on else 'Capture Paused'}
-            </div>""", unsafe_allow_html=True)
-
-    with c3:
-        elapsed = str(datetime.datetime.now() - ss.session_start).split(".")[0]
-        buf_pct = int(cnt / capture.MAX_PACKETS * 100)
-        st.markdown(f"""<div style='font-size:.85rem;opacity:.8;line-height:1.6;margin-top:4px'>
-            ⏱ Session: <b>{elapsed}</b><br>
-            📦 Buffer: <b>{cnt:,} / {capture.MAX_PACKETS:,}</b> ({buf_pct}%)<br>
-            🔔 Alerts: <b>{len(ss.alert_history)}</b> this session
-        </div>""", unsafe_allow_html=True)
-
-    with c4:
-        st.write("") # spacer
-        csv_b = get_csv_bytes(capture.captured_packets)
-        fname = f"capture_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-        st.download_button("⬇ Download CSV", csv_b or b"", fname, "text/csv", disabled=not csv_b, use_container_width=True)
-        if st.button("🗑 Reset Session", use_container_width=True):
-            capture.captured_packets.clear(); capture.dns_queries.clear()
-            ss.alert_history.clear(); reset_notifications(); st.rerun()
-
-    st.write("---")
-    # Return defaults: proto_filter, ps_thresh, fl_thresh, syn_thresh
-    return "All", 10, 100, 50
+def _chart_layout(height=260):
+    return dict(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                margin=dict(t=8, b=8, l=4, r=4), height=height,
+                xaxis_title=None, yaxis_title=None)
 
 
-def show_dashboard():
-    st.set_page_config(page_title="Sentinel | Network Traffic Analyzer", layout="wide")
-    _init_session()
-    _css(st.session_state.theme)
+def _load_logo():
+    try:
+        b64 = base64.b64encode(LOGO_SVG.read_bytes()).decode()
+        return f'<img src="data:image/svg+xml;base64,{b64}" alt="Sentinel">'
+    except OSError:
+        return icon("app", 32)
 
-    # Auto-start
-    if not capture.is_capturing:
-        capture.start_capture_thread()
-        time.sleep(0.5)
 
-    proto_filter, ps_thresh, fl_thresh, syn_thresh = _navbar(None)
+LOGO = _load_logo()
 
-    df, summary, proto_dist = analyze_packets(capture.captured_packets)
-    df_view = df[df["protocol"] == proto_filter].copy() if (not df.empty and proto_filter != "All") else df.copy()
 
-    # ── Empty state ───────────────────────────────────────────────────────────
-    if df.empty:
-        st.markdown('<div class="kard" style="text-align:center;padding:100px 20px"><h3 style="opacity:.5;font-weight:400">Waiting for traffic…</h3><p style="opacity:.35">Sniffing engine initializing. Packets will appear here.</p></div>', unsafe_allow_html=True)
+def _group(title, ico, sub="", count=""):
+    """libadwaita preferences-group style heading."""
+    st.markdown(f'<div class="gn-group">{icon(ico, 16)}<span>{esc(title)}</span>'
+                f'{f"<span class=sub>{esc(sub)}</span>" if sub else ""}'
+                f'{f"<span class=count>{esc(count)}</span>" if count else ""}</div>',
+                unsafe_allow_html=True)
+
+
+def _row(title, subtitle="", lead="info", lead_cls="", suffix="", mono=False):
+    """A boxed-list row: round icon, title + subtitle, suffix. Inputs must be pre-escaped."""
+    t_cls = "t mono" if mono else "t"
+    sub = f'<div class="s">{subtitle}</div>' if subtitle else ""
+    return (f'<div class="gn-row"><div class="lead {lead_cls}">{icon(lead, 16)}</div>'
+            f'<div class="body"><div class="{t_cls}">{title}</div>{sub}</div>'
+            f'<div class="suffix">{suffix}</div></div>')
+
+
+def _boxed(rows):
+    st.markdown(f'<div class="gn-list">{"".join(rows)}</div>', unsafe_allow_html=True)
+
+
+# ── Session state ────────────────────────────────────────────────────────────
+def _init_session():
+    defaults = {
+        "session_start":   datetime.datetime.now(),
+        "alert_history":   {},      # alert key -> record
+        "email_cfg":       {},
+        "email_alerts_on": False,
+        "email_high_only": True,
+        "replay_thread":   None,
+        "replay_stop":     None,
+        "autostarted":     False,
+        "iface":           "any",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+def _replaying():
+    t = st.session_state.replay_thread
+    return t is not None and t.is_alive()
+
+
+def _stop_replay():
+    ev = st.session_state.replay_stop
+    if ev is not None:
+        ev.set()
+
+
+def _reset_session():
+    _stop_replay()
+    capture.clear()
+    st.session_state.alert_history = {}
+    st.session_state.session_start = datetime.datetime.now()
+    reset_notifications()
+
+
+# ── Sidebar (static controls — not re-run by the auto-refresh fragment) ─────
+def _side_label(text, ico):
+    st.sidebar.markdown(f'<div class="gn-side-label">{icon(ico, 14)}{esc(text)}</div>',
+                        unsafe_allow_html=True)
+
+
+def _sidebar():
+    ss = st.session_state
+    sb = st.sidebar
+    sb.markdown(f'<div class="gn-side-title">{LOGO}<span>Sentinel</span></div>', unsafe_allow_html=True)
+
+    _side_label("Capture", "network")
+    ifaces = capture.get_interfaces()
+    if ss.iface not in ifaces:
+        ss.iface = "any"
+    sb.selectbox("Interface", ifaces, key="iface", disabled=capture.is_capturing,
+                 help="Network interface to sniff. 'any' uses scapy's default. "
+                      "Stop the capture to change it.")
+    if capture.capture_error:
+        sb.error(capture.capture_error, icon=":material/error:")
+    elif capture.is_running() and not capture.is_capturing:
+        sb.caption("Stopping capture…")
+    refresh = sb.slider("Refresh interval", 1, 10, 2, format="%d s",
+                        help="How often the dashboard updates while capturing.")
+
+    _side_label("Analysis", "search")
+    proto = sb.segmented_control("Protocol", PROTOCOLS, default="All", required=True,
+                                 help="Filters charts and the packet log. Alerts always use all traffic.")
+    with sb.expander("Detection sensitivity", icon=":material/tune:"):
+        window = st.slider("Detection window", 5, 60, 10, format="%d s")
+        ps = st.slider("Port scan — distinct ports", 5, 200, 15,
+                       help="Distinct destination ports probed with bare SYNs by one source in the window.")
+        fl = st.slider("Flood — packets / second", 50, 5000, 500, step=50,
+                       help="Average packet rate from one source over the window.")
+        syn = st.slider("SYN flood — bare SYNs", 10, 1000, 50, step=10,
+                        help="Bare SYN packets from one source in the window.")
+
+    _side_label("Privacy & notifications", "app")
+    geoip.enabled = sb.toggle(":material/public: GeoIP lookups", value=True,
+                              help="Sends public IP addresses to ip-api.com to resolve their location.")
+    _email_settings(sb)
+
+    _side_label("Tools", "history")
+    _replay_settings(sb)
+    return dict(proto=proto or "All", window=window, ps=ps, fl=fl, syn=syn, refresh=refresh)
+
+
+def _email_settings(sb):
+    ss = st.session_state
+    with sb.expander("Email alerts", icon=":material/mail:"):
+        with st.form("email_form", border=False):
+            cfg = ss.email_cfg
+            host = st.text_input("SMTP host", cfg.get("smtp_host", "smtp.gmail.com"))
+            port = st.number_input("SMTP port", 1, 65535, int(cfg.get("smtp_port", 587)),
+                                   help="587 = STARTTLS, 465 = SSL")
+            user = st.text_input("Username / sender", cfg.get("smtp_user", ""))
+            pwd = st.text_input("Password", cfg.get("smtp_pass", ""), type="password",
+                                help="For Gmail use an App Password.")
+            to = st.text_input("Send alerts to", cfg.get("to_email", ""))
+            if st.form_submit_button("Save", icon=":material/save:", width="stretch"):
+                ss.email_cfg = dict(smtp_host=host.strip(), smtp_port=int(port),
+                                    smtp_user=user.strip(), smtp_pass=pwd, to_email=to.strip())
+                st.success("Saved", icon=":material/check_circle:")
+        ready = config_complete(ss.email_cfg)
+        st.toggle("Email on new alerts", key="email_alerts_on", disabled=not ready)
+        st.checkbox("High severity only", key="email_high_only", disabled=not ready)
+        if st.button("Send test email", icon=":material/send:", disabled=not ready, width="stretch"):
+            with st.spinner("Sending…"):
+                ok, info = send_test_email(ss.email_cfg)
+            if ok:
+                st.success(info, icon=":material/check_circle:")
+            else:
+                st.error(info, icon=":material/error:")
+        if _EMAIL_STATUS:
+            ok, info = _EMAIL_STATUS["last"]
+            st.caption((":material/check_circle: " if ok else ":material/error: ") + info)
+
+
+def _replay_settings(sb):
+    ss = st.session_state
+    with sb.expander("Replay a capture", icon=":material/replay:"):
+        up = st.file_uploader("CSV exported by Sentinel", type=["csv"])
+        speed = st.select_slider("Speed", [10, 20, 50, 100, 500, 1000], value=50,
+                                 format_func=lambda v: f"{v} pkt/s")
+        c1, c2 = st.columns(2)
+        if c1.button("Play", icon=":material/play_arrow:", disabled=up is None or _replaying(),
+                     width="stretch"):
+            pkts = replay_mod.load_csv(up)
+            if not pkts:
+                st.error("No packets found in that file.", icon=":material/error:")
+            else:
+                ss.replay_stop = threading.Event()
+                ss.replay_thread = replay_mod.replay_into(
+                    pkts, capture.add_packet, delay=1.0 / speed, stop_event=ss.replay_stop)
+                st.rerun()
+        if c2.button("Stop", icon=":material/stop:", disabled=not _replaying(), width="stretch"):
+            _stop_replay()
+            st.rerun()
+        if _replaying():
+            st.caption("Replay in progress…")
+
+
+# ── Header bar ───────────────────────────────────────────────────────────────
+def _headerbar(cnt):
+    ss = st.session_state
+    if capture.capture_error:
+        pill = '<span class="gn-pill error"><span class="dot"></span>Capture error</span>'
+    elif capture.is_capturing:
+        pill = (f'<span class="gn-pill live"><span class="dot"></span>Live · '
+                f'{esc(capture.current_iface or "any")}</span>')
+    elif _replaying():
+        pill = '<span class="gn-pill live"><span class="dot"></span>Replaying</span>'
     else:
-        # ── Metrics (#4 ARP shown) ────────────────────────────────────────────
-        c = st.columns(6)
-        c[0].metric("TOTAL",     f"{summary['total']:,}")
-        c[1].metric("TCP",       f"{summary['tcp']:,}")
-        c[2].metric("UDP",       f"{summary['udp']:,}")
-        c[3].metric("ICMP",      f"{summary['icmp']:,}")
-        c[4].metric("ARP",       f"{summary['arp']:,}")
-        c[5].metric("THROUGHPUT",summary["total_size"])
-        st.write("---")
+        pill = '<span class="gn-pill idle"><span class="dot"></span>Paused</span>'
 
-        # ── Row 1: Protocol pie + Top Source IPs + Top Dest IPs ────────────────
-        r1a, r1b, r1c = st.columns(3)
-        with r1a:
-            st.markdown(f"{ACTIVITY} **Protocol Mix**", unsafe_allow_html=True)
-            fig = px.pie(values=list(proto_dist.values()), names=list(proto_dist.keys()),
-                         hole=.75, color_discrete_sequence=COLORS)
-            fig.update_layout(**CHART_LAYOUT, showlegend=True,
-                legend=dict(orientation="h",yanchor="bottom",y=-.2,xanchor="center",x=.5))
-            st.plotly_chart(fig, use_container_width=True)
-        with r1b:
-            st.markdown(f"{ACTIVITY} **Top Source IPs**", unsafe_allow_html=True)
-            if summary["top_src"]:
-                src_df = pd.DataFrame(list(summary["top_src"].items()), columns=["IP","Count"])
-                fig2 = px.bar(src_df, x="IP", y="Count", color_discrete_sequence=["#007AFF"])
-                fig2.update_layout(**CHART_LAYOUT, xaxis_title=None, yaxis_title=None)
-                st.plotly_chart(fig2, use_container_width=True)
-        with r1c:
-            st.markdown(f"{ACTIVITY} **Top Destination IPs**", unsafe_allow_html=True)
-            if summary["top_dst"]:
-                dst_df = pd.DataFrame(list(summary["top_dst"].items()), columns=["IP","Count"])
-                fig3 = px.bar(dst_df, x="IP", y="Count", color_discrete_sequence=["#5E5CE6"])
-                fig3.update_layout(**CHART_LAYOUT, xaxis_title=None, yaxis_title=None)
-                st.plotly_chart(fig3, use_container_width=True)
-        st.write("---")
+    elapsed = str(datetime.datetime.now() - ss.session_start).split(".")[0]
+    buf_pct = int(cnt / capture.MAX_PACKETS * 100)
+    n_alerts = len(ss.alert_history)
 
-        # ── Row 2: Traffic Over Time + IP Intelligence ────────────────────────
-        r2a, r2b = st.columns([3, 2])
-        with r2a:
-            ts = get_time_series(df_view)
-            if not ts.empty:
-                st.markdown(f"{ACTIVITY} **Traffic Over Time** (packets/sec)", unsafe_allow_html=True)
-                fig_ts = px.line(ts, x="timestamp", y="count", color_discrete_sequence=["#007AFF"])
-                fig_ts.update_layout(**CHART_LAYOUT, xaxis_title=None, yaxis_title=None)
-                fig_ts.update_traces(fill="tozeroy", fillcolor="rgba(0,122,255,.1)")
-                st.plotly_chart(fig_ts, use_container_width=True)
-        with r2b:
-            st.markdown(f"{GLOBE} **IP Intelligence**", unsafe_allow_html=True)
-            top_ips = list({**summary["top_src"], **summary["top_dst"]}.keys())[:6]
-            rows = ""
-            for ip in top_ips:
-                loc  = get_ip_info(ip)
-                host = get_hostname(ip)
-                hlbl = f"({host})" if host != ip else ""
-                rows += f'<div class="geo-row"><div><span class="mono">{ip}</span> <span class="dim">{hlbl}</span></div><span style="opacity:.7">📍 {loc}</span></div>'
-            st.markdown(f'<div class="kard" style="padding:14px">{rows}</div>', unsafe_allow_html=True)
-        st.write("---")
+    left, right = st.columns([3, 2], vertical_alignment="center")
+    with left:
+        st.markdown(f"""<div class="gn-title">{LOGO}
+              <div><h1>Sentinel</h1><p>Network Traffic Analyzer</p></div></div>
+            <div class="gn-chips">{pill}
+              <span class="gn-chip">{icon('history', 14)}Session <b>{elapsed}</b></span>
+              <span class="gn-chip">{icon('list', 14)}Buffer <b>{cnt:,}</b> / {capture.MAX_PACKETS:,} ({buf_pct}%)</span>
+              <span class="gn-chip">{icon('warning', 14)}<b>{n_alerts}</b> alert{'s' if n_alerts != 1 else ''}</span>
+            </div>""", unsafe_allow_html=True)
+    with right:
+        bar = st.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center")
+        with bar:
+            if capture.is_capturing:
+                if st.button("Stop", icon=":material/pause:", help="Pause packet capture"):
+                    capture.stop_capture()
+                    st.rerun(scope="app")
+            else:
+                if st.button("Start", icon=":material/play_arrow:", type="primary",
+                             disabled=capture.is_running(), help="Start packet capture"):
+                    capture.start_capture_thread(ss.iface)
+                    st.rerun(scope="app")
+            fname = f"capture_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            st.download_button("Export", icon=":material/download:",
+                               data=lambda: get_csv_bytes(capture.get_packets()) or b"",
+                               file_name=fname, mime="text/csv", disabled=cnt == 0,
+                               on_click="ignore", help="Download the packet buffer as CSV")
+            if st.button("", icon=":material/delete_sweep:", type="tertiary",
+                         help="Reset session — clears packets, DNS log and alerts"):
+                _reset_session()
+                st.rerun(scope="app")
+    st.write("")
 
-        # ── Row 3: Size hist + TCP flags + Threat Intelligence ────────────────
-        r3a, r3b, r3c = st.columns(3)
-        with r3a:
-            sz = get_size_distribution(df_view)
-            if sz:
-                st.markdown("**Packet Size Distribution**", unsafe_allow_html=True)
-                fig_sz = px.bar(x=list(sz.keys()), y=list(sz.values()),
-                                color_discrete_sequence=["#FF9500"])
-                fig_sz.update_layout(**CHART_LAYOUT, xaxis_title=None, yaxis_title=None)
-                st.plotly_chart(fig_sz, use_container_width=True)
-        with r3b:
-            flags = get_tcp_flag_counts(df_view)
-            if flags:
-                st.markdown("**TCP Flag Distribution**", unsafe_allow_html=True)
-                fig_fl = px.bar(x=list(flags.keys()), y=list(flags.values()),
-                                color_discrete_sequence=["#5E5CE6"])
-                fig_fl.update_layout(**CHART_LAYOUT, xaxis_title=None, yaxis_title=None)
-                st.plotly_chart(fig_fl, use_container_width=True)
-        with r3c:
-            alerts = detect_alerts(df, ps_thresh, fl_thresh, syn_thresh)
-            known = {f"{a['type']}|{a['message']}" for a in st.session_state.alert_history}
-            for a in alerts:
-                key = f"{a['type']}|{a['message']}"
-                if key not in known:
-                    a_copy = dict(a); a_copy["ts"] = datetime.datetime.now().strftime("%H:%M:%S")
-                    st.session_state.alert_history.append(a_copy)
-                    if st.session_state.email_alerts_on and st.session_state.email_cfg.get("smtp_user"):
-                        send_email_alert(a, st.session_state.email_cfg)
-            if alerts:
-                st.markdown(f'<div style="display:flex;align-items:center;color:#FF3B30">{ALERT_IC}<h3 style="margin:0">Threat Intelligence</h3></div>', unsafe_allow_html=True)
-                st.write("")
-                for a in alerts:
-                    s = SEVERITY_STYLE.get(a.get("severity","Medium"), SEVERITY_STYLE["Medium"])
-                    st.markdown(f"""<div class="kard" style="background:{s['bg']};border:1px solid {s['border']};padding:16px;margin-bottom:8px">
-                        <div style="display:flex;align-items:center;margin-bottom:6px">
-                            <span style="font-weight:700;color:{s['color']};font-size:.72rem;letter-spacing:.1em">{a['type']} ALERT</span>
-                            <span class="abadge" style="background:{s['badge']};color:{s['color']}">{a.get('severity','?')}</span>
-                        </div>
-                        <div style="opacity:.9">{a['message']}</div>
-                    </div>""", unsafe_allow_html=True)
-            if st.session_state.alert_history:
-                with st.expander(f"📋 Alert History ({len(st.session_state.alert_history)} total)"):
-                    hist_df = pd.DataFrame(st.session_state.alert_history)[["ts","type","severity","message"]]
-                    hist_df.columns = ["Time","Type","Severity","Message"]
-                    st.dataframe(hist_df, use_container_width=True)
 
-        if flags or sz or alerts:
-            st.write("---")
-
-        # ── Row 4: ICMP Type Breakdown ────────────────────────────────────────
-        icmp = get_icmp_breakdown(df_view)
-        if icmp:
-            st.markdown("**ICMP Type Breakdown**", unsafe_allow_html=True)
-            fig_ic = px.pie(values=list(icmp.values()), names=list(icmp.keys()),
-                            hole=.5, color_discrete_sequence=COLORS)
-            fig_ic.update_layout(**CHART_LAYOUT, showlegend=True,
-                legend=dict(orientation="h",yanchor="bottom",y=-.3,xanchor="center",x=.5))
-            st.plotly_chart(fig_ic, use_container_width=True)
-            st.write("---")
-
-        # ── DNS Query Tracker (#19) ───────────────────────────────────────────
-        top_domains = get_top_domains(capture.dns_queries)
-        if top_domains:
-            st.markdown(f"{DNS_IC} **DNS Query Log**", unsafe_allow_html=True)
-            d1, d2 = st.columns([2,3])
-            with d1:
-                dns_df = pd.DataFrame(list(top_domains.items()), columns=["Domain","Queries"])
-                st.dataframe(dns_df, use_container_width=True, hide_index=True)
-            with d2:
-                fig_dns = px.bar(dns_df.head(8), x="Queries", y="Domain",
-                                 orientation="h", color_discrete_sequence=["#34C759"])
-                fig_dns.update_layout(**CHART_LAYOUT, xaxis_title=None, yaxis_title=None)
-                st.plotly_chart(fig_dns, use_container_width=True)
-            st.write("---")
-
-        # ── World Map (#18) ───────────────────────────────────────────────────
-        if HAS_FOLIUM:
-            map_ips = list({**summary["top_src"], **summary["top_dst"]}.keys())[:10]
-            coords  = [(ip, get_ip_coords(ip)) for ip in map_ips]
-            coords  = [(ip, c) for ip, c in coords if c]
-            if coords:
-                st.markdown(f"{GLOBE} **Traffic Origin Map**", unsafe_allow_html=True)
-                m = folium.Map(location=[20, 0], zoom_start=2,
-                               tiles="CartoDB dark_matter")
-                for ip, (lat, lon) in coords:
-                    folium.CircleMarker([lat, lon], radius=8, color="#007AFF",
-                        fill=True, fill_color="#007AFF", fill_opacity=.6,
-                        popup=f"{ip} — {get_ip_info(ip)}").add_to(m)
-                st_folium(m, use_container_width=True, height=350)
-                st.write("---")
+# ── Alerts ───────────────────────────────────────────────────────────────────
+def _record_alerts(alerts):
+    ss = st.session_state
+    now = datetime.datetime.now().strftime("%H:%M:%S")
+    for a in alerts:
+        rec = ss.alert_history.get(a["key"])
+        if rec is None:
+            ss.alert_history[a["key"]] = {"first_seen": now, "last_seen": now,
+                                          "type": a["type"], "severity": a["severity"],
+                                          "message": a["message"], "hits": 1}
         else:
-            st.info("💡 Install `folium` and `streamlit-folium` to enable the world map.", icon="🗺️")
+            rec.update(last_seen=now, message=a["message"], hits=rec["hits"] + 1)
 
-        # ── Packet log (filtered) ─────────────────────────────────────────────
-        lbl = f" — {proto_filter} only" if proto_filter != "All" else ""
-        st.markdown(f"<p style='font-size:.72rem;font-weight:700;opacity:.4;letter-spacing:.1em'>INGESTION LOG{lbl}</p>", unsafe_allow_html=True)
-        st.dataframe(df_view.tail(20), use_container_width=True)
+        if (ss.email_alerts_on and config_complete(ss.email_cfg)
+                and (a["severity"] == "High" or not ss.email_high_only)):
+            send_email_alert(a, ss.email_cfg,
+                             on_result=lambda ok, info: _EMAIL_STATUS.update(last=(ok, info)))
 
 
+def _render_alerts(alerts, window):
+    ss = st.session_state
+    _group("Threats", "warning", sub=f"last {window}s",
+           count=f"{len(alerts)} active" if alerts else "")
+    if alerts:
+        rows = []
+        for a in alerts:
+            cls = SEVERITY.get(a.get("severity"), "warn")
+            rows.append(_row(esc(a["type"].title()), esc(a["message"]), lead="warning", lead_cls=cls,
+                             suffix=f'<span class="tag {cls}">{esc(a["severity"])}</span>'))
+        _boxed(rows)
+    else:
+        _boxed([_row("No active threats", "Traffic looks normal in the detection window",
+                     lead="ok", lead_cls="ok")])
 
-    # ── Auto-refresh ──────────────────────────────────────────────────────────
-    if capture.is_capturing:
-        time.sleep(1)
-        st.rerun()
+    if ss.alert_history:
+        with st.expander(f"Alert history · {len(ss.alert_history)}", icon=":material/history:"):
+            hist = pd.DataFrame(list(ss.alert_history.values()))[
+                ["first_seen", "last_seen", "type", "severity", "hits", "message"]]
+            st.dataframe(hist, width="stretch", hide_index=True, column_config={
+                "first_seen": "First seen", "last_seen": "Last seen", "type": "Type",
+                "severity": "Severity", "hits": st.column_config.NumberColumn("Hits", format="%d"),
+                "message": "Latest detail"})
+
+
+# ── Dashboard body ───────────────────────────────────────────────────────────
+def _status_page(title, text, ico="network"):
+    st.markdown(f'<div class="gn-status"><div class="big">{icon(ico, 96)}</div>'
+                f'<h2>{esc(title)}</h2><p>{esc(text)}</p></div>', unsafe_allow_html=True)
+
+
+def _bar(x, y, color, height=240, horizontal=False):
+    if horizontal:
+        fig = px.bar(x=y, y=x, orientation="h", color_discrete_sequence=[color])
+        fig.update_yaxes(autorange="reversed", type="category")
+    else:
+        fig = px.bar(x=x, y=y, color_discrete_sequence=[color])
+    fig.update_traces(marker_line_width=0, hovertemplate="%{y}: %{x}<extra></extra>" if horizontal
+                      else "%{x}: %{y}<extra></extra>")
+    fig.update_layout(**_chart_layout(height), bargap=.35)
+    st.plotly_chart(fig, width="stretch")
+
+
+def _donut(values, names, height=240):
+    fig = px.pie(values=values, names=names, hole=.7, color_discrete_sequence=DONUT)
+    fig.update_traces(textinfo="none", hovertemplate="%{label}: %{value} (%{percent})<extra></extra>",
+                      marker=dict(line=dict(width=0)))
+    fig.update_layout(**_chart_layout(height), showlegend=True,
+                      legend=dict(orientation="v", yanchor="middle", y=.5, x=1.02))
+    st.plotly_chart(fig, width="stretch")
+
+
+def _body(opts):
+    packets = capture.get_packets()
+    _headerbar(len(packets))
+
+    df, summary, proto_dist = analyze_packets(packets)
+
+    # Alerts always evaluate all traffic, independent of the protocol filter.
+    alerts = detect_alerts(df, opts["ps"], opts["fl"], opts["syn"], window=opts["window"])
+    _record_alerts(alerts)
+
+    if df.empty:
+        if capture.capture_error:
+            _status_page("Unable to Capture", capture.capture_error, "error")
+        elif capture.is_capturing:
+            _status_page("Waiting for Traffic", "The capture engine is running — packets will appear here.")
+        else:
+            _status_page("Capture Paused", "Press Start, or replay a saved capture from the sidebar.")
+        return
+
+    proto = opts["proto"]
+    df_view = df[df["protocol"] == proto] if proto != "All" else df
+    ts = get_time_series(df_view)
+
+    # ── Overview metrics ──
+    m = st.columns(7)
+    m[0].metric("Packets", f"{summary['total']:,}", border=True, icon=":material/stacks:")
+    m[1].metric("TCP", f"{summary['tcp']:,}", border=True, icon=":material/swap_horiz:")
+    m[2].metric("UDP", f"{summary['udp']:,}", border=True, icon=":material/sync_alt:")
+    m[3].metric("ICMP", f"{summary['icmp']:,}", border=True, icon=":material/network_ping:")
+    m[4].metric("ARP", f"{summary['arp']:,}", border=True, icon=":material/lan:")
+    m[5].metric("Data", summary["total_size"], border=True, icon=":material/database:")
+    m[6].metric("Avg rate", summary["rate"], border=True, icon=":material/speed:")
+    st.write("")
+
+    if df_view.empty:
+        st.info(f"No {proto} packets in the buffer yet.", icon=":material/filter_alt:")
+
+    # ── Traffic ──
+    t1, t2 = st.columns([2, 1])
+    with t1:
+        _group("Traffic", "traffic", sub="packets per second · last 2 min")
+        with st.container(border=True, key="card_traffic"):
+            if not ts.empty:
+                fig = px.area(ts, x="time", y="count", color_discrete_sequence=[C_BLUE])
+                fig.update_traces(line=dict(width=2), hovertemplate="%{x|%H:%M:%S}: %{y} pkt/s<extra></extra>")
+                fig.update_layout(**_chart_layout(250))
+                st.plotly_chart(fig, width="stretch")
+            else:
+                st.caption("No traffic in the last 2 minutes.")
+    with t2:
+        _group("Protocols", "speed")
+        with st.container(border=True, key="card_proto"):
+            _donut(list(proto_dist.values()), list(proto_dist.keys()), height=250)
+
+    # ── Top talkers ──
+    view_src = df_view["src_ip"].value_counts().head(6)
+    view_dst = df_view["dst_ip"].value_counts().head(6)
+    a1, a2 = st.columns(2)
+    with a1:
+        _group("Top sources", "upload")
+        with st.container(border=True, key="card_src"):
+            if not view_src.empty:
+                _bar(list(view_src.index), list(view_src.values), C_BLUE, horizontal=True)
+    with a2:
+        _group("Top destinations", "download")
+        with st.container(border=True, key="card_dst"):
+            if not view_dst.empty:
+                _bar(list(view_dst.index), list(view_dst.values), C_SLATE, horizontal=True)
+
+    # ── Hosts + Threats ──
+    h1, h2 = st.columns(2)
+    with h1:
+        _group("Hosts", "server", sub="busiest addresses")
+        top_ips = list(dict.fromkeys(list(view_src.index) + list(view_dst.index)))[:6]
+        rows = []
+        for ip in top_ips:
+            host = get_hostname(ip)
+            local = is_private(ip)
+            loc = get_ip_info(ip)
+            rows.append(_row(esc(ip), esc(host) if host != ip else ("Local network" if local else "No reverse DNS"),
+                             lead="computer" if local else "globe", mono=True,
+                             suffix=f'{icon("location", 14)}{esc(loc)}'))
+        _boxed(rows)
+    with h2:
+        _render_alerts(alerts, opts["window"])
+    st.write("")
+
+    # ── Packet analysis ──
+    sz = get_size_distribution(df_view)
+    flags = get_tcp_flag_counts(df_view)
+    icmp = get_icmp_breakdown(df_view)
+    panels = [p for p in (("Packet sizes", "list", sz), ("TCP flags", "network", flags),
+                          ("ICMP types", "info", icmp)) if p[2]]
+    if panels:
+        cols = st.columns(len(panels))
+        for i, (col, (title, ico, data)) in enumerate(zip(cols, panels)):
+            with col:
+                _group(title, ico)
+                with st.container(border=True, key=f"card_an{i}"):
+                    if title == "ICMP types":
+                        _donut(list(data.values()), list(data.keys()), height=220)
+                    else:
+                        _bar(list(data.keys()), list(data.values()), (C_BLUE, C_SLATE)[i % 2], height=220)
+
+    # ── DNS ──
+    top_domains = get_top_domains(capture.get_dns_queries())
+    if top_domains:
+        _group("DNS queries", "dns", sub="most requested domains", count=f"{len(top_domains)} shown")
+        with st.container(border=True, key="card_dns"):
+            d1, d2 = st.columns([2, 3])
+            dns_df = pd.DataFrame(list(top_domains.items()), columns=["Domain", "Queries"])
+            with d1:
+                st.dataframe(dns_df, width="stretch", hide_index=True, height=260, column_config={
+                    "Queries": st.column_config.ProgressColumn(
+                        "Queries", format="%d", min_value=0, max_value=int(dns_df["Queries"].max()))})
+            with d2:
+                _bar(list(dns_df["Domain"].head(8)), list(dns_df["Queries"].head(8)), C_TEAL,
+                     height=260, horizontal=True)
+
+    # ── World map ──
+    if geoip.enabled:
+        talkers = pd.concat([df["src_ip"], df["dst_ip"]]).value_counts()
+        public = [ip for ip in talkers.index if not is_private(ip)][:20]
+        points = []
+        for ip in public:
+            c_ = get_ip_coords(ip)
+            if c_:
+                points.append({"ip": ip, "lat": c_[0], "lon": c_[1], "location": get_ip_info(ip),
+                               "packets": int(talkers[ip])})
+        _group("World map", "globe", sub="public endpoints · size = packets")
+        with st.container(border=True, key="card_map"):
+            if points:
+                map_df = pd.DataFrame(points)
+                fig = px.scatter_geo(map_df, lat="lat", lon="lon", size="packets", size_max=26,
+                                     hover_name="ip",
+                                     hover_data={"location": True, "packets": True, "lat": False, "lon": False})
+                fig.update_traces(marker=dict(color=MAP["marker"], opacity=.9, sizemin=6,
+                                              line=dict(width=1.5, color=MAP["outline"])))
+                fig.update_geos(projection_type="natural earth", showframe=False,
+                                bgcolor="rgba(0,0,0,0)",
+                                showocean=True, oceancolor=MAP["ocean"],
+                                showland=True, landcolor=MAP["land"],
+                                showcountries=True, countrycolor=MAP["border"], countrywidth=.6,
+                                showcoastlines=True, coastlinecolor=MAP["border"], coastlinewidth=.6,
+                                showlakes=False, lataxis_range=[-58, 85])
+                fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", height=440,
+                                  margin=dict(t=0, b=0, l=0, r=0), showlegend=False)
+                st.plotly_chart(fig, width="stretch")
+            else:
+                st.caption("Resolving public IP locations…" if public else "No public IPs seen yet.")
+
+    # ── Packet log ──
+    _group("Packets", "list", sub=f"latest 50{f' · {proto} only' if proto != 'All' else ''}")
+    cols = [c for c in LOG_COLUMNS if c in df_view.columns]
+    st.dataframe(df_view[cols].tail(50).iloc[::-1], width="stretch", hide_index=True, column_config={
+        "timestamp": "Time", "src_ip": "Source", "src_port": st.column_config.NumberColumn("Port", format="%d"),
+        "dst_ip": "Destination", "dst_port": st.column_config.NumberColumn("Port ", format="%d"),
+        "protocol": "Proto", "size": st.column_config.NumberColumn("Size", format="%d B"),
+        "tcp_flags": "Flags", "icmp_type": "ICMP", "info": "Summary", "payload": "Payload"})
+
+
+# ── Entry point ──────────────────────────────────────────────────────────────
+def show_dashboard():
+    st.set_page_config(page_title="Sentinel · Network Traffic Analyzer",
+                       page_icon=str(LOGO_PNG) if LOGO_PNG.exists() else ":material/shield:",
+                       layout="wide")
+    _init_session()
+
+    # Auto-start capture once per browser session (not after the user stops it).
+    if not st.session_state.autostarted:
+        st.session_state.autostarted = True
+        if not capture.is_capturing:
+            capture.start_capture_thread(None if st.session_state.iface == "any"
+                                         else st.session_state.iface)
+
+    _css()
+    opts = _sidebar()
+
+    live = capture.is_capturing or _replaying()
+
+    @st.fragment(run_every=opts["refresh"] if live else None)
+    def _live_body():
+        _body(opts)
+        # When capture stops (or errors) or a replay finishes, refresh the
+        # whole page so the sidebar controls and refresh schedule update.
+        if live != (capture.is_capturing or _replaying()):
+            st.rerun(scope="app")
+
+    _live_body()
 
 
 if __name__ == "__main__":
