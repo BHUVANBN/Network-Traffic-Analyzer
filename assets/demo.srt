@@ -1,0 +1,192 @@
+1
+00:00:00,000 --> 00:00:05,300
+This is Sentinel, an open source real-time network traffic analyzer built with
+
+2
+00:00:05,300 --> 00:00:08,700
+Python, Scapy, Pandas, and Streamlit.
+
+3
+00:00:09,100 --> 00:00:12,080
+Sentinel captures packets from a network interface,
+
+4
+00:00:12,080 --> 00:00:15,780
+analyzes them continuously, detects common attack patterns,
+
+5
+00:00:15,780 --> 00:00:20,220
+and presents everything in a live dashboard that looks and feels like a native
+
+6
+00:00:20,220 --> 00:00:21,880
+desktop application.
+
+7
+00:00:22,320 --> 00:00:27,700
+Under the hood, a background capture thread uses Scapy to decode IPv4,
+
+8
+00:00:27,700 --> 00:00:35,080
+IPv6, TCP, UDP, ICMP, and ARP traffic into a thread-safe buffer of the latest
+
+9
+00:00:35,080 --> 00:00:36,900
+10,000 packets.
+
+10
+00:00:37,920 --> 00:00:42,060
+Analysis, detection, and enrichment modules work on snapshots of that buffer,
+
+11
+00:00:42,060 --> 00:00:45,760
+and the Streamlit dashboard refreshes every couple of seconds.
+
+12
+00:00:46,160 --> 00:00:48,500
+Getting started takes three steps.
+
+13
+00:00:48,620 --> 00:00:51,780
+Create a virtual environment, install the requirements,
+
+14
+00:00:51,780 --> 00:00:53,480
+and launch the dashboard.
+
+15
+00:00:54,120 --> 00:00:58,120
+Packet capture needs root privileges, or the packet capture capability on
+
+16
+00:00:58,120 --> 00:00:58,960
+Linux.
+
+17
+00:00:59,300 --> 00:01:01,520
+Here is the dashboard running.
+
+18
+00:01:01,720 --> 00:01:06,020
+For this demo, Sentinel is analyzing sample traffic that includes a simulated
+
+19
+00:01:06,020 --> 00:01:07,120
+attack.
+
+20
+00:01:07,500 --> 00:01:10,840
+The header shows the capture status, session time,
+
+21
+00:01:10,840 --> 00:01:15,220
+buffer usage, and alert count, with buttons to start or stop capture,
+
+22
+00:01:15,220 --> 00:01:18,020
+export the packets, and reset the session.
+
+23
+00:01:18,260 --> 00:01:22,020
+The overview cards summarize the captured packets by protocol,
+
+24
+00:01:22,020 --> 00:01:25,680
+along with the total data volume and the average transfer rate.
+
+25
+00:01:25,780 --> 00:01:29,760
+The traffic chart plots packets per second over the last two minutes,
+
+26
+00:01:29,760 --> 00:01:31,600
+next to the protocol mix.
+
+27
+00:01:32,260 --> 00:01:37,220
+Top sources and top destinations reveal which hosts generate the most traffic.
+
+28
+00:01:37,420 --> 00:01:42,560
+The hosts list enriches each address with reverse DNS and geolocation.
+
+29
+00:01:43,100 --> 00:01:46,820
+Next to it, the threats panel shows active detections.
+
+30
+00:01:46,960 --> 00:01:51,720
+Here, Sentinel has flagged a port scan and a SYN flood coming from one machine
+
+31
+00:01:51,720 --> 00:01:53,400
+on the local network.
+
+32
+00:01:54,200 --> 00:01:58,280
+Detection runs over a sliding time window and only counts connection attempts,
+
+33
+00:01:58,280 --> 00:02:01,660
+which avoids false alarms from normal server replies.
+
+34
+00:02:02,300 --> 00:02:05,300
+Further down are the packet size, TCP flag,
+
+35
+00:02:05,300 --> 00:02:10,380
+and ICMP type breakdowns, followed by the most requested DNS domains.
+
+36
+00:02:10,820 --> 00:02:14,580
+The world map plots public endpoints sized by traffic volume,
+
+37
+00:02:14,580 --> 00:02:18,040
+and the packet log lists the latest packets with ports,
+
+38
+00:02:18,040 --> 00:02:20,280
+flags, and a payload preview.
+
+39
+00:02:20,420 --> 00:02:22,880
+The sidebar holds the controls.
+
+40
+00:02:23,100 --> 00:02:25,520
+You can filter every chart by protocol,
+
+41
+00:02:25,520 --> 00:02:29,040
+choose the capture interface, and tune the detection window and alert
+
+42
+00:02:29,040 --> 00:02:31,240
+thresholds to suit your network.
+
+43
+00:02:31,680 --> 00:02:35,100
+Alerts can also be sent by email over SMTP,
+
+44
+00:02:35,120 --> 00:02:39,380
+and exported captures can be replayed into the dashboard for offline analysis
+
+45
+00:02:39,380 --> 00:02:40,940
+or demonstrations.
+
+46
+00:02:41,620 --> 00:02:44,080
+Sentinel is designed for learning and home labs.
+
+47
+00:02:44,080 --> 00:02:48,620
+Only monitor networks you own or are authorized to analyze.
+
+48
+00:02:48,620 --> 00:02:52,160
+The source code and documentation are available on GitHub.
+

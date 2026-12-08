@@ -8,6 +8,14 @@
 
 ---
 
+## Demo
+
+https://github.com/user-attachments/assets/29260a42-0342-497a-a284-a7222899d3d3
+
+A three-minute narrated walkthrough covering the architecture, setup, every dashboard panel, threat detection, the sidebar controls and capture replay. Captions are embedded in the video and also available as [`assets/demo.srt`](assets/demo.srt).
+
+The recording shows the actual application analyzing sample traffic, including a simulated port scan and SYN flood.
+
 ## Overview
 
 Sentinel captures packets on a local network interface, analyzes them continuously and presents the results in a web dashboard. It summarizes traffic by protocol and host, tracks DNS queries, enriches public addresses with geolocation and reverse DNS, and raises alerts for common attack patterns such as port scans and SYN floods.
@@ -146,7 +154,7 @@ exporter.py           CSV export and protocol chart generation
 replay.py             CSV loading and replay into the live buffer
 notifier.py           SMTP email notifications
 icons.py              System symbolic icon loader with built-in fallbacks
-assets/               Logo (SVG and PNG)
+assets/               Logo and demo video captions
 .streamlit/           Streamlit theme configuration
 tests/                Pytest suite
 ```
